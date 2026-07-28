@@ -1,0 +1,7 @@
+interface:
+  display_name: "Engramory 记忆"
+  short_description: "按需安全保存、回忆、同步、整理和删除每个项目的长期记忆"
+  default_prompt: "使用 $engramory 保存、回忆或同步当前项目的长期记忆。"
+
+policy:
+  allow_implicit_invocation: true
