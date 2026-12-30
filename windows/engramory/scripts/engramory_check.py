@@ -10,6 +10,12 @@ import os
 import sys
 
 
+def _configure_utf8_stdio():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
+
+
 def env_positive_int(name, default):
     raw = os.environ.get(name)
     if raw is None:
@@ -47,6 +53,7 @@ def crossed(lines, size, line_cap, byte_cap):
 
 
 def main(argv):
+    _configure_utf8_stdio()
     if len(argv) != 2 or argv[1] in {"-h", "--help"}:
         if len(argv) == 2:
             print((__doc__ or "").strip())

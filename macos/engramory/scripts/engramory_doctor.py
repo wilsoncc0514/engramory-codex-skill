@@ -4,6 +4,7 @@
 Usage:
   engramory_doctor.py <MEMORY_ROOT>
   engramory_doctor.py <MEMORY_ROOT> --no-schema
+  engramory_doctor.py <MEMORY_ROOT> --health
 
 The no-schema mode checks capacity, containment, pointers, duplicate slugs, and
 orphans without reading note bodies. Strict mode also validates frontmatter and
@@ -101,7 +102,7 @@ def walk_notes(root, issues):
             if not filename.lower().endswith(".md") or filename == "MEMORY.md":
                 continue
             path = Path(dirpath) / filename
-            if not contained(path, root):
+            if not contained(path, root) or not path.is_file():
                 issues.append(f"note escapes store and was not read: {path}")
                 continue
             key = filename.lower()
@@ -129,6 +130,25 @@ def check_schema(name, path, issues):
     if fields is None:
         issues.append(f"{name}: missing or unclosed frontmatter")
         return
+    validate_fields(name, fields, body, issues)
+    return fields
+
+
+def validate_fields(name, fields, body, issues):
+    if fields.get("name") != Path(name).stem:
+        issues.append(f"{name}: filename mismatch")
+    if fields.get("status", "active") not in {"active", "stale", "archived"}:
+        issues.append(f"{name}: invalid status")
+    if "verified_at" in fields and not valid_date(fields["verified_at"]):
+        issues.append(f"{name}: invalid verification date")
+    if "superseded_by" in fields and not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", fields["superseded_by"]):
+        issues.append(f"{name}: invalid replacement")
+    if fields.get("created", "") > fields.get("updated", "9999-12-31"):
+        issues.append(f"{name}: updated before created")
+    if "verified_at" in fields and fields["verified_at"] < fields.get("created", ""):
+        issues.append(f"{name}: verification before created")
+    if fields.get("superseded_by") and fields.get("status") != "stale":
+        issues.append(f"{name}: replacement requires stale status")
     if fields.get("__malformed__"):
         issues.append(f"{name}: malformed frontmatter line")
     if fields.get("__duplicate__"):
@@ -138,11 +158,11 @@ def check_schema(name, path, issues):
             issues.append(f"{name}: missing {key}")
     note_type = fields.get("type")
     if note_type and note_type not in VALID_TYPES:
-        issues.append(f"{name}: invalid type {note_type!r}")
+        issues.append(f"{name}: invalid type")
     for key in ("created", "updated"):
         value = fields.get(key)
         if value and not valid_date(value):
-            issues.append(f"{name}: invalid {key} date {value!r}")
+            issues.append(f"{name}: invalid {key} date")
     if note_type in {"feedback", "project"}:
         if not WHY_RE.search(body):
             issues.append(f"{name}: missing Why: line")
@@ -150,13 +170,39 @@ def check_schema(name, path, issues):
             issues.append(f"{name}: missing How to apply: line")
 
 
+def graph_issues(records):
+    issues = []
+    for start, fields in records.items():
+        if fields.get("status") == "archived":
+            issues.append(f"{start}: archived but indexed")
+        seen = set()
+        node = start
+        while node in records and records[node].get("superseded_by"):
+            if node in seen:
+                issues.append(f"{start}: replacement cycle")
+                break
+            seen.add(node)
+            node = records[node]["superseded_by"]
+        else:
+            if node not in records:
+                issues.append(f"{start}: missing replacement")
+            elif seen and records[node].get("status", "active") != "active":
+                issues.append(f"{start}: replacement is not active")
+    return issues
+
+
 def main(argv):
     if "-h" in argv or "--help" in argv:
         print((__doc__ or "").strip())
         return 0
+    if any(a.startswith("-") and a not in ("--no-schema", "--health") for a in argv[1:]):
+        return 64
     positional = [item for item in argv[1:] if not item.startswith("-")]
     if len(positional) != 1:
         print("usage: engramory_doctor.py <MEMORY_ROOT> [--no-schema]")
+        return 64
+    health = "--health" in argv
+    if health and "--no-schema" in argv:
         return 64
     strict = "--no-schema" not in argv
     try:
@@ -195,7 +241,7 @@ def main(argv):
 
     notes = walk_notes(root, issues)
     indexed = set()
-    for target in sorted(set(POINTER_RE.findall(index_text))):
+    for target in POINTER_RE.findall(index_text):
         if REMOTE_RE.match(target):
             continue
         if "://" in target:
@@ -209,6 +255,9 @@ def main(argv):
             issues.append(f"missing or escaping pointer: {target}")
             continue
         resolved = candidate.resolve()
+        if not resolved.is_file():
+            issues.append("index pointer is not a file")
+            continue
         if resolved.parts[len(root.parts)].lower() in EXCLUDED:
             continue
         key = resolved.name
@@ -220,16 +269,31 @@ def main(argv):
         if key not in notes:
             issues.append(f"index points outside active note graph: {target}")
         else:
+            if key in indexed:
+                issues.append(f"{key}: duplicate pointer")
             indexed.add(key)
+
+    records = {}
 
     for name, path in sorted(notes.items()):
         if name not in indexed:
             issues.append(f"orphan note not indexed: {name}")
         if strict:
-            check_schema(name, path, issues)
+            fields = check_schema(name, path, issues)
+            if fields and name in indexed:
+                records[path.stem] = fields
+                stamp = fields.get("verified_at") or fields.get("updated")
+                if health and (fields.get("status") == "stale" or
+                               (stamp and valid_date(stamp) and
+                                (datetime.date.today()-datetime.date.fromisoformat(stamp)).days >= 90)):
+                    print(f"REVIEW: {name}")
+    if strict:
+        issues.extend(graph_issues(records))
 
     for issue in issues:
         print(f"ISSUE: {issue}")
+    if health:
+        print(f'Health: {len(indexed)} indexed / {len(notes)} notes / {len(issues)} issues')
     if issues:
         print(f"engramory-doctor: {len(issues)} issue(s)")
         return 1

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Validate an Engramory store.
+"""Validate an Engramory store (Windows variant with reparse-point checks).
 
 Usage:
   engramory_doctor.py <MEMORY_ROOT>
   engramory_doctor.py <MEMORY_ROOT> --no-schema
+  engramory_doctor.py <MEMORY_ROOT> --health
 
 The no-schema mode checks capacity, containment, pointers, duplicate slugs, and
 orphans without reading note bodies. Strict mode also validates frontmatter and
@@ -14,6 +15,7 @@ import datetime
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 
 
@@ -31,6 +33,23 @@ HOW_RE = re.compile(
     re.I | re.M,
 )
 MAX_NOTE_BYTES = 4 * 1024 * 1024
+REPARSE_FLAG = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+
+
+def _configure_utf8_stdio():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
+
+
+def is_link_or_reparse(path):
+    try:
+        info = Path(path).lstat()
+    except OSError:
+        return True
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    return bool(getattr(info, "st_file_attributes", 0) & REPARSE_FLAG)
 
 
 def env_positive_int(name, default):
@@ -43,7 +62,15 @@ def env_positive_int(name, default):
 
 def contained(path, root):
     try:
-        Path(path).resolve(strict=True).relative_to(root)
+        target = Path(path)
+        if is_link_or_reparse(target):
+            return False
+        current = target.parent
+        while current != root and current != current.parent:
+            if is_link_or_reparse(current):
+                return False
+            current = current.parent
+        target.resolve(strict=True).relative_to(root)
         return True
     except (OSError, RuntimeError, ValueError):
         return False
@@ -92,16 +119,29 @@ def parse_frontmatter(text):
 def walk_notes(root, issues):
     notes = {}
     folded = {}
-    for dirpath, dirnames, filenames in os.walk(root):
-        relative = Path(dirpath).resolve().relative_to(root)
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        current_dir = Path(dirpath)
+        if current_dir != root and is_link_or_reparse(current_dir):
+            issues.append(f"directory is a link or reparse point and was skipped: {current_dir}")
+            dirnames[:] = []
+            continue
+        safe_dirs = []
+        for dname in dirnames:
+            sub = current_dir / dname
+            if is_link_or_reparse(sub):
+                issues.append(f"subdirectory is a link or reparse point and was skipped: {sub}")
+                continue
+            safe_dirs.append(dname)
+        dirnames[:] = safe_dirs
+        relative = current_dir.resolve().relative_to(root)
         if relative.parts and relative.parts[0].lower() in EXCLUDED:
             dirnames[:] = []
             continue
         for filename in filenames:
-            if not filename.lower().endswith(".md") or filename == "MEMORY.md":
+            if not filename.lower().endswith(".md") or filename.lower() == "memory.md":
                 continue
-            path = Path(dirpath) / filename
-            if not contained(path, root):
+            path = current_dir / filename
+            if not contained(path, root) or not path.is_file():
                 issues.append(f"note escapes store and was not read: {path}")
                 continue
             key = filename.lower()
@@ -129,6 +169,25 @@ def check_schema(name, path, issues):
     if fields is None:
         issues.append(f"{name}: missing or unclosed frontmatter")
         return
+    validate_fields(name, fields, body, issues)
+    return fields
+
+
+def validate_fields(name, fields, body, issues):
+    if fields.get("name") != Path(name).stem:
+        issues.append(f"{name}: filename mismatch")
+    if fields.get("status", "active") not in {"active", "stale", "archived"}:
+        issues.append(f"{name}: invalid status")
+    if "verified_at" in fields and not valid_date(fields["verified_at"]):
+        issues.append(f"{name}: invalid verification date")
+    if "superseded_by" in fields and not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", fields["superseded_by"]):
+        issues.append(f"{name}: invalid replacement")
+    if fields.get("created", "") > fields.get("updated", "9999-12-31"):
+        issues.append(f"{name}: updated before created")
+    if "verified_at" in fields and fields["verified_at"] < fields.get("created", ""):
+        issues.append(f"{name}: verification before created")
+    if fields.get("superseded_by") and fields.get("status") != "stale":
+        issues.append(f"{name}: replacement requires stale status")
     if fields.get("__malformed__"):
         issues.append(f"{name}: malformed frontmatter line")
     if fields.get("__duplicate__"):
@@ -138,11 +197,11 @@ def check_schema(name, path, issues):
             issues.append(f"{name}: missing {key}")
     note_type = fields.get("type")
     if note_type and note_type not in VALID_TYPES:
-        issues.append(f"{name}: invalid type {note_type!r}")
+        issues.append(f"{name}: invalid type")
     for key in ("created", "updated"):
         value = fields.get(key)
         if value and not valid_date(value):
-            issues.append(f"{name}: invalid {key} date {value!r}")
+            issues.append(f"{name}: invalid {key} date")
     if note_type in {"feedback", "project"}:
         if not WHY_RE.search(body):
             issues.append(f"{name}: missing Why: line")
@@ -150,17 +209,48 @@ def check_schema(name, path, issues):
             issues.append(f"{name}: missing How to apply: line")
 
 
+def graph_issues(records):
+    issues = []
+    for start, fields in records.items():
+        if fields.get("status") == "archived":
+            issues.append(f"{start}: archived but indexed")
+        seen = set()
+        node = start
+        while node in records and records[node].get("superseded_by"):
+            if node in seen:
+                issues.append(f"{start}: replacement cycle")
+                break
+            seen.add(node)
+            node = records[node]["superseded_by"]
+        else:
+            if node not in records:
+                issues.append(f"{start}: missing replacement")
+            elif seen and records[node].get("status", "active") != "active":
+                issues.append(f"{start}: replacement is not active")
+    return issues
+
+
 def main(argv):
+    _configure_utf8_stdio()
     if "-h" in argv or "--help" in argv:
         print((__doc__ or "").strip())
         return 0
+    if any(a.startswith("-") and a not in ("--no-schema", "--health") for a in argv[1:]):
+        return 64
     positional = [item for item in argv[1:] if not item.startswith("-")]
     if len(positional) != 1:
         print("usage: engramory_doctor.py <MEMORY_ROOT> [--no-schema]")
         return 64
+    health = "--health" in argv
+    if health and "--no-schema" in argv:
+        return 64
     strict = "--no-schema" not in argv
     try:
-        root = Path(positional[0]).expanduser().resolve(strict=True)
+        raw_root = Path(positional[0]).expanduser()
+        if is_link_or_reparse(raw_root):
+            print(f"engramory-doctor: refusing symlink or reparse-point root: {raw_root}")
+            return 1
+        root = raw_root.resolve(strict=True)
     except (OSError, RuntimeError) as exc:
         print(f"engramory-doctor: invalid memory root: {exc}")
         return 1
@@ -169,7 +259,7 @@ def main(argv):
         return 1
 
     index = root / "MEMORY.md"
-    if index.is_symlink() or not index.is_file() or not contained(index, root):
+    if is_link_or_reparse(index) or not index.is_file() or not contained(index, root):
         print(f"engramory-doctor: missing, symlinked, or escaping index: {index}")
         return 1
 
@@ -195,13 +285,13 @@ def main(argv):
 
     notes = walk_notes(root, issues)
     indexed = set()
-    for target in sorted(set(POINTER_RE.findall(index_text))):
+    for target in POINTER_RE.findall(index_text):
         if REMOTE_RE.match(target):
             continue
         if "://" in target:
             issues.append(f"non-remote URL scheme in pointer: {target}")
             continue
-        if Path(target).is_absolute() or ".." in Path(target).parts:
+        if Path(target).is_absolute() or ".." in Path(target).parts or target.startswith(("/", "\\")):
             issues.append(f"pointer escapes store: {target}")
             continue
         candidate = root / target
@@ -209,6 +299,9 @@ def main(argv):
             issues.append(f"missing or escaping pointer: {target}")
             continue
         resolved = candidate.resolve()
+        if not resolved.is_file():
+            issues.append("index pointer is not a file")
+            continue
         if resolved.parts[len(root.parts)].lower() in EXCLUDED:
             continue
         key = resolved.name
@@ -220,16 +313,31 @@ def main(argv):
         if key not in notes:
             issues.append(f"index points outside active note graph: {target}")
         else:
+            if key in indexed:
+                issues.append(f"{key}: duplicate pointer")
             indexed.add(key)
+
+    records = {}
 
     for name, path in sorted(notes.items()):
         if name not in indexed:
             issues.append(f"orphan note not indexed: {name}")
         if strict:
-            check_schema(name, path, issues)
+            fields = check_schema(name, path, issues)
+            if fields and name in indexed:
+                records[path.stem] = fields
+                stamp = fields.get("verified_at") or fields.get("updated")
+                if health and (fields.get("status") == "stale" or
+                               (stamp and valid_date(stamp) and
+                                (datetime.date.today()-datetime.date.fromisoformat(stamp)).days >= 90)):
+                    print(f"REVIEW: {name}")
+    if strict:
+        issues.extend(graph_issues(records))
 
     for issue in issues:
         print(f"ISSUE: {issue}")
+    if health:
+        print(f'Health: {len(indexed)} indexed / {len(notes)} notes / {len(issues)} issues')
     if issues:
         print(f"engramory-doctor: {len(issues)} issue(s)")
         return 1
