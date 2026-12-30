@@ -43,9 +43,18 @@ Allow genuinely remote `http`, `https`, `ftp`, `ftps`, `ssh`, `git+...`, and
 
 ## Concurrency
 
-Engramory is single-writer. The validators do not lock `MEMORY.md` or note files.
-Two concurrent writers can both pass a size check and then lose or overwrite an
-update. Serialize all writes to one store.
+Use engramory_store.py for all mutations. It uses a nonblocking directory flock,
+an expected index + target digest, local pattern preflight, and per-file replacement.
+Readers and external editors do not honor the lock. Use a trusted private local
+directory; avoid network shares, concurrent sync and untrusted writable parents.
+No regex guarantees secrecy. Do not include secrets in prompts, CLI arguments or logs.
+
+On ordinary write errors, the writer attempts to restore prior bytes; it does not
+overwrite detected conflicting edits. These are NOT atomic multi-file transactions.
+Power loss, forced exit or failed rollback can leave orphan notes or private
+.engramory-* staging files. Stop writes, use doctor --no-schema, inspect approved
+paths and compare a trusted backup. Obtain authorization before restoring files,
+reconciling partial updates or removing leftovers. Never replay untrusted files.
 
 ## Hooks
 

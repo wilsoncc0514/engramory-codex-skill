@@ -2,18 +2,20 @@
 
 ## Upstream
 
-This repository contains an independent adaptation of the Engramory protocol:
+This repository contains an independent, unofficial adaptation of the Engramory protocol:
 
 - Project: `tinqiao-oss/engramory`
 - URL: https://github.com/tinqiao-oss/engramory
-- Adaptation baseline: `9469d79c0445c7238df8ba5e00241beca6532bd6`
+- Adaptation baseline: `9469d79c0445c7238df8ba5e00241beca6532bd6` (Engramory 0.7.0)
 - Upstream license: MIT
 - Upstream copyright: Copyright (c) 2026 Beijing Tinqiao Technology Co., Ltd.
 
-The adaptation changes the integration model from standing rules to an
-explicit/semantic OpenAI Codex Skill, adds conservative store-resolution and
-security rules, does not install hooks, and supplies separate macOS and Windows
-command variants.
+The Codex Edition 2.1 adaptation changes the integration model from standing rules
+to an explicit/semantic OpenAI Codex Skill, adds conservative store-resolution
+and security rules, introduces `engramory_store.py` with platform-native locking
+and revision checks, adds `doctor --health` and replacement-chain validation,
+does not install hooks or background services, and supplies separate macOS and
+Windows command variants.
 
 This project is unofficial and is not affiliated with or endorsed by
 tinqiao-oss, Beijing Tinqiao Technology Co., Ltd., or OpenAI.

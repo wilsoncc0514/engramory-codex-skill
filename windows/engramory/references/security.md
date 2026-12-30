@@ -1,4 +1,4 @@
-# Engramory security reference
+# Engramory security reference (Windows)
 
 ## Threat model
 
@@ -32,24 +32,44 @@ positives and false negatives, so this remains a deliberate writing rule.
 Before opening the index or a note:
 
 1. Resolve the real store root.
-2. Refuse a symlinked `MEMORY.md`.
+2. Refuse a symlinked, junctioned, or reparse-point `MEMORY.md` or note file.
 3. Resolve the target path.
 4. Confirm the resolved target is the root or a descendant of the root.
-5. Reject absolute paths, parent traversal, `file://`, unknown URL schemes, and
-   escaping symlinks.
+5. Reject absolute paths, parent traversal, `file://`, unknown URL schemes,
+   Windows reserved device names (`con`, `prn`, `aux`, `nul`, `com1`–`com9`,
+   `lpt1`–`lpt9`), and escaping symlinks/junctions.
 
 Allow genuinely remote `http`, `https`, `ftp`, `ftps`, `ssh`, `git+...`, and
 `mailto` references as external locations, but do not treat them as local notes.
 
-On Windows, treat junctions and other reparse points as link-like paths. Resolve
-the final target before access and refuse it when the resolved target leaves the
-store. Do not assume that a path is safe merely because `is_symlink()` is false.
+On Windows, treat junctions and other reparse points as link-like paths. Inspect
+`FILE_ATTRIBUTE_REPARSE_POINT` via `lstat().st_file_attributes` in addition to
+`is_symlink()`, and confirm the resolved target remains inside the store root.
 
 ## Concurrency
 
-Engramory is single-writer. The validators do not lock `MEMORY.md` or note files.
-Two concurrent writers can both pass a size check and then lose or overwrite an
-update. Serialize all writes to one store.
+Use `engramory_store.py` for all mutations. On Windows it does not depend on
+Unix-only modules (`fcntl`, `O_NOFOLLOW`, or `O_DIRECTORY`). Instead it acquires
+a nonblocking exclusive byte lock on `.engramory-store.lock` via
+`msvcrt.locking`, checks an expected index + target digest, runs local pattern
+preflight, verifies handles against path/reparse metadata, and replaces files
+after closing temporary handles.
+
+Readers and external editors do not honor the lock. Keep the store in a
+trusted, private local NTFS directory with restrictive user ACLs (Python's
+POSIX mode bits such as `0o700` do not replace Windows NTFS ACLs). Avoid network
+shares, concurrent sync clients, and untrusted writable parent directories.
+No regex guarantees secrecy. Do not include secrets in prompts, CLI arguments,
+or logs.
+
+On ordinary write errors, the writer attempts to restore prior bytes; it does not
+overwrite detected conflicting edits. These are NOT atomic multi-file
+transactions. Power loss, forced exit, antivirus file locking, or failed
+rollback can leave orphan notes or private `.engramory-*` staging files (or a
+stale empty `.engramory-store.lock` file). Stop writes, run `doctor --no-schema`,
+inspect approved paths, and compare a trusted backup. Obtain authorization
+before restoring files, reconciling partial updates, or removing leftovers.
+Never replay untrusted files.
 
 ## Hooks
 
