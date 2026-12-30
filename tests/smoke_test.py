@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Cross-platform comprehensive test suite for one Engramory Skill variant."""
 
+import ast
 import datetime
 import json
 import os
@@ -93,10 +94,24 @@ def main():
         assert r'py -3 "<skill-root>\scripts\engramory_store.py"' in skill_text
         assert r'py -3 "<skill-root>\scripts\engramory_doctor.py"' in skill_text
         assert "python3 <skill-root>" not in skill_text
-        assert "fcntl" not in store_text
-        assert "O_NOFOLLOW" not in store_text
-        assert "O_DIRECTORY" not in store_text
-        assert "msvcrt" in store_text
+        tree = ast.parse(store_text)
+        imports = {
+            alias.name
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Import)
+            for alias in node.names
+        } | {
+            node.module
+            for node in ast.walk(tree)
+            if isinstance(node, ast.ImportFrom) and node.module
+        }
+        attrs = {
+            node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)
+        }
+        assert "fcntl" not in imports
+        assert "O_NOFOLLOW" not in attrs
+        assert "O_DIRECTORY" not in attrs
+        assert "msvcrt" in imports
         assert "FILE_ATTRIBUTE_REPARSE_POINT" in store_text
         assert "py -3" in protocol_text
 

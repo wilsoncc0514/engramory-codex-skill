@@ -2,7 +2,7 @@
 
 Commands: search, init, revision, put, archive, delete.
 Uses msvcrt.locking on a dedicated lock file (.engramory-store.lock) and
-reparse-point / path-containment checks instead of Unix flock/O_NOFOLLOW.
+reparse-point / path-containment checks without Unix-only locking or open flags.
 """
 import argparse
 import errno
